@@ -167,7 +167,16 @@ async function handleGetRequest(request: Request, env: Env): Promise<Response> {
 				);
 			}
 
-			const categories = await wpRes.json();
+			const rawCategories: any[] = await wpRes.json();
+			const categories = rawCategories.map((cat) => ({
+				...cat,
+				image: cat.image?.src
+					? {
+							...cat.image,
+							src: `${workerOrigin}/api/image?url=${encodeURIComponent(cat.image.src)}`,
+						}
+					: cat.image,
+			}));
 			return jsonResponse(categories, 200, 900);
 		}
 

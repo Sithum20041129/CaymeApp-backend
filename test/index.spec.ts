@@ -313,4 +313,196 @@ describe("cayme-api worker", () => {
 		await waitOnExecutionContext(ctx3);
 		expect(res3.status).toBe(400);
 	});
+
+	it("forwards pagination headers and sort params on /api/products", async () => {
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+			new Response(
+				JSON.stringify([
+					{
+						id: 101,
+						name: "Alpha Lamp",
+						slug: "alpha-lamp",
+						permalink: "http://caymelighting.com/product/alpha-lamp/",
+						short_description: "",
+						description: "",
+						categories: [{ id: 132, name: "Cayman Newlight", slug: "cayman-newlight" }],
+						images: [],
+					},
+				]),
+				{
+					status: 200,
+					headers: {
+						"Content-Type": "application/json",
+						"X-WP-Total": "514",
+						"X-WP-TotalPages": "26",
+					},
+				}
+			)
+		);
+
+		const ctx = createExecutionContext();
+		const res = await worker.fetch(
+			new IncomingRequest(
+				"https://pagination.example.com/api/products?page=2&per_page=20&sort=name-asc"
+			),
+			env,
+			ctx
+		);
+		await waitOnExecutionContext(ctx);
+
+		expect(res.status).toBe(200);
+		expect(res.headers.get("X-WP-Total")).toBe("514");
+		expect(res.headers.get("X-WP-TotalPages")).toBe("26");
+		expect(res.headers.get("X-Page")).toBe("2");
+		expect(res.headers.get("X-Per-Page")).toBe("20");
+		expect(res.headers.get("Access-Control-Expose-Headers")).toContain("X-WP-Total");
+
+		const calledUrl = new URL(String(fetchSpy.mock.calls[0][0]));
+		expect(calledUrl.searchParams.get("page")).toBe("2");
+		expect(calledUrl.searchParams.get("per_page")).toBe("20");
+		expect(calledUrl.searchParams.get("orderby")).toBe("title");
+		expect(calledUrl.searchParams.get("order")).toBe("asc");
+
+		const body = (await res.json()) as any[];
+		expect(body[0].permalink).toBe("https://caymelighting.com/product/alpha-lamp/");
+		expect(body[0].categories[0].slug).toBe("cayman-newlight");
+	});
+
+	it("filters by specs and search across multiple upstream pages and serves /api/filters", async () => {
+		const mockCategories = [
+			{ id: 132, name: "Cayman Newlight", slug: "cayman-newlight", parent: 0 },
+			{ id: 133, name: "Hyundai Lighting", slug: "hyundai-lighting", parent: 0 },
+			{ id: 154, name: "WALL LIGHT", slug: "wall-light", parent: 132 },
+			{ id: 168, name: "DOWN LIGHT", slug: "down-light-hyundai-lighting", parent: 133 },
+		];
+
+		const page1 = [
+			{
+				id: 1,
+				name: "WL-100",
+				slug: "wl-100",
+				short_description: "",
+				description:
+					"<table><tr><th>Power</th><th>Color Temperature</th></tr><tr><td>12W</td><td>3000K</td></tr></table>",
+				categories: [{ id: 154, name: "WALL LIGHT", slug: "wall-light" }],
+				images: [],
+			},
+			{
+				id: 2,
+				name: "DL-200",
+				slug: "dl-200",
+				short_description: "",
+				description:
+					"<table><tr><th>Power</th><th>Color Temperature</th></tr><tr><td>24W</td><td>4000K</td></tr></table>",
+				categories: [
+					{ id: 133, name: "Hyundai Lighting", slug: "hyundai-lighting" },
+					{ id: 168, name: "DOWN LIGHT", slug: "down-light-hyundai-lighting" },
+				],
+				images: [],
+			},
+		];
+
+		const page2 = [
+			{
+				id: 3,
+				name: "WL-300",
+				slug: "wl-300",
+				short_description: "",
+				description:
+					"<table><tr><th>Power</th><th>Color Temperature</th></tr><tr><td>12W</td><td>4000K</td></tr></table>",
+				categories: [{ id: 154, name: "WALL LIGHT", slug: "wall-light" }],
+				images: [],
+			},
+		];
+
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+			const u = new URL(String(input));
+			if (u.pathname.endsWith("/products/categories")) {
+				return new Response(JSON.stringify(mockCategories), {
+					status: 200,
+					headers: { "Content-Type": "application/json" },
+				});
+			}
+			if (u.searchParams.get("page") === "2") {
+				return new Response(JSON.stringify(page2), {
+					status: 200,
+					headers: {
+						"Content-Type": "application/json",
+						"X-WP-Total": "3",
+						"X-WP-TotalPages": "2",
+					},
+				});
+			}
+			return new Response(JSON.stringify(page1), {
+				status: 200,
+				headers: {
+					"Content-Type": "application/json",
+					"X-WP-Total": "3",
+					"X-WP-TotalPages": "2",
+				},
+			});
+		});
+
+		// 1. /api/filters returns metadata across all pages
+		const ctxFilters = createExecutionContext();
+		const resFilters = await worker.fetch(
+			new IncomingRequest("https://indexed.example.com/api/filters"),
+			env,
+			ctxFilters
+		);
+		await waitOnExecutionContext(ctxFilters);
+		expect(resFilters.status).toBe(200);
+		const meta = (await resFilters.json()) as any;
+		expect(meta.totalProducts).toBe(3);
+		expect(meta.brandSubcategories["Cayman Newlight"]).toEqual(["WALL LIGHT"]);
+		expect(meta.brandSubcategories["Hyundai Lighting"]).toEqual(["DOWN LIGHT"]);
+		expect(meta.options.powers).toEqual(["12W", "24W"]);
+		expect(meta.options.colorTemperatures).toEqual(["3000K", "4000K"]);
+
+		// 2. Paginated backend spec filter (?power=12W&per_page=1&page=1 and page=2)
+		const ctxP1 = createExecutionContext();
+		const resP1 = await worker.fetch(
+			new IncomingRequest(
+				"https://indexed.example.com/api/products?power=12W&per_page=1&page=1"
+			),
+			env,
+			ctxP1
+		);
+		await waitOnExecutionContext(ctxP1);
+		expect(resP1.status).toBe(200);
+		expect(resP1.headers.get("X-WP-Total")).toBe("2");
+		expect(resP1.headers.get("X-WP-TotalPages")).toBe("2");
+		const p1Body = (await resP1.json()) as any[];
+		expect(p1Body).toHaveLength(1);
+		expect(p1Body[0].name).toBe("WL-100");
+
+		const ctxP2 = createExecutionContext();
+		const resP2 = await worker.fetch(
+			new IncomingRequest(
+				"https://indexed.example.com/api/products?power=12W&per_page=1&page=2"
+			),
+			env,
+			ctxP2
+		);
+		await waitOnExecutionContext(ctxP2);
+		expect(resP2.status).toBe(200);
+		const p2Body = (await resP2.json()) as any[];
+		expect(p2Body).toHaveLength(1);
+		expect(p2Body[0].name).toBe("WL-300");
+
+		// 3. Backend search finds specs (3000K) across full catalog
+		const ctxSearch = createExecutionContext();
+		const resSearch = await worker.fetch(
+			new IncomingRequest(
+				"https://indexed.example.com/api/products?search=3000K"
+			),
+			env,
+			ctxSearch
+		);
+		await waitOnExecutionContext(ctxSearch);
+		expect(resSearch.status).toBe(200);
+		expect(resSearch.headers.get("X-WP-Total")).toBe("1");
+		const searchBody = (await resSearch.json()) as any[];
+		expect(searchBody[0].name).toBe("WL-100");
+	});
 });

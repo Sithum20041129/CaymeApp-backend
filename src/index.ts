@@ -50,12 +50,6 @@ const KNOWN_PRODUCT_TYPES = [
 	'LED Bulb',
 ];
 
-const UNIVERSAL_IMAGE_MIME_TYPES = new Set([
-	'image/png',
-	'image/jpeg',
-	'image/gif',
-]);
-
 interface FormattedProduct {
 	id: number;
 	name: string;
@@ -149,7 +143,10 @@ export default {
 		const response = await handleGetRequest(request, env, ctx);
 
 		const cacheControl = response.headers.get('Cache-Control') || '';
-		if (response.status === 200 && cacheControl.includes('public')) {
+		if (
+			(response.status === 200 || response.status === 302) &&
+			cacheControl.includes('public')
+		) {
 			ctx.waitUntil(cache.put(cacheKey, response.clone()));
 		}
 
@@ -1053,32 +1050,25 @@ async function handleImageRequest(url: URL, env: Env): Promise<Response> {
 		);
 	}
 
-	// Primary path: normalize & resize via wsrv.nl (handles Canva SVGs with <mask>/<filter>, WebP, AVIF, CMYK JPEGs, and oversized files)
-	const wsrvUrl = buildWsrvUrl(parsedTarget.toString(), width, targetFormat);
-	try {
-		const wsrvRes = await fetch(wsrvUrl.toString(), {
+	// Primary path: redirect directly to wsrv.nl (Cloudflare Workers cannot reliably subrequest wsrv.nl due to
+	// Cloudflare-to-Cloudflare/WAF restrictions, while iOS, Android, and browsers fetch wsrv.nl directly with 200 OK).
+	// Pass ?direct=1 to bypass the redirect and use the direct WordPress fallback pipeline.
+	const useDirect = url.searchParams.get('direct') === '1';
+	if (!useDirect) {
+		const wsrvUrl = buildWsrvUrl(parsedTarget.toString(), width, targetFormat);
+		return new Response(null, {
+			status: 302,
 			headers: {
-				'User-Agent': 'CaymeMobileApp/1.0',
-				Accept: 'image/png,image/jpeg,image/gif,*/*;q=0.8',
+				Location: wsrvUrl.toString(),
+				'Cache-Control': `public, max-age=${IMAGE_CACHE_TTL}, stale-while-revalidate=${IMAGE_CACHE_TTL}`,
+				'X-Image-Normalized': `wsrv-redirect-${targetFormat}`,
+				'X-Image-Width': String(width),
+				...CORS_HEADERS,
 			},
-			cf: { cacheTtl: IMAGE_CACHE_TTL, cacheEverything: true },
 		});
-
-		const wsrvMime = normalizeMimeType(wsrvRes.headers.get('Content-Type'));
-		if (wsrvRes.ok && UNIVERSAL_IMAGE_MIME_TYPES.has(wsrvMime)) {
-			return buildCleanImageResponse(wsrvRes.body, {
-				contentType: wsrvMime,
-				cacheControl: `public, max-age=${IMAGE_CACHE_TTL}, stale-while-revalidate=${IMAGE_CACHE_TTL}`,
-				normalizedBy: `wsrv-${targetFormat}`,
-				width,
-			});
-		}
-		await wsrvRes.body?.cancel();
-	} catch {
-		// Fall through to resilient direct fallback below
 	}
 
-	// Fallback path: fetch directly from WordPress and serve only if universally compatible on iOS & Android
+	// Direct fallback path (?direct=1): fetch from WordPress and serve only if universally compatible on iOS & Android
 	const directRes = await fetch(parsedTarget.toString(), {
 		headers: {
 			'User-Agent': 'CaymeMobileApp/1.0',

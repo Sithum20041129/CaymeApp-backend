@@ -112,18 +112,8 @@ describe("cayme-api worker", () => {
 		expect(fetchSpy).toHaveBeenCalledTimes(1);
 	});
 
-	it("normalizes Canva SVG images to PNG via wsrv.nl with clean headers and edge cache", async () => {
-		const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
-			new Response(SAMPLE_PNG_BYTES, {
-				status: 200,
-				headers: {
-					"Content-Type": "image/png",
-					Vary: "Accept-Encoding",
-					"Content-Security-Policy": "upgrade-insecure-requests",
-					"X-Powered-By": "upstream",
-				},
-			})
-		);
+	it("redirects Canva SVG images to wsrv.nl PNG with edge cache and no worker subrequest", async () => {
+		const fetchSpy = vi.spyOn(globalThis, "fetch");
 
 		const source = "https://caymelighting.com/wp-content/uploads/2026/11/PD-P92059.svg";
 		const apiUrl = `https://example.com/api/image?url=${encodeURIComponent(source)}`;
@@ -132,40 +122,30 @@ describe("cayme-api worker", () => {
 		const res1 = await worker.fetch(new IncomingRequest(apiUrl), env, ctx1);
 		await waitOnExecutionContext(ctx1);
 
-		expect(res1.status).toBe(200);
-		expect(res1.headers.get("Content-Type")).toBe("image/png");
-		expect(res1.headers.get("X-Image-Normalized")).toBe("wsrv-png");
+		expect(res1.status).toBe(302);
+		expect(res1.headers.get("X-Image-Normalized")).toBe("wsrv-redirect-png");
 		expect(res1.headers.get("X-Image-Width")).toBe("1000");
 		expect(res1.headers.get("X-Cache")).toBe("MISS");
-		// Upstream noisy headers must not be forwarded
-		expect(res1.headers.get("Vary")).toBeNull();
-		expect(res1.headers.get("Content-Security-Policy")).toBeNull();
-		expect(res1.headers.get("X-Powered-By")).toBeNull();
+		expect(fetchSpy).not.toHaveBeenCalled();
 
-		const calledUrl = new URL(String(fetchSpy.mock.calls[0][0]));
-		expect(calledUrl.origin).toBe("https://wsrv.nl");
-		expect(calledUrl.searchParams.get("url")).toBe(source);
-		expect(calledUrl.searchParams.get("w")).toBe("1000");
-		expect(calledUrl.searchParams.get("output")).toBe("png");
+		const location = new URL(res1.headers.get("Location") || "");
+		expect(location.origin).toBe("https://wsrv.nl");
+		expect(location.searchParams.get("url")).toBe(source);
+		expect(location.searchParams.get("w")).toBe("1000");
+		expect(location.searchParams.get("we")).toBe("1");
+		expect(location.searchParams.get("output")).toBe("png");
 
 		// Second request should be served from Cloudflare edge cache
 		const ctx2 = createExecutionContext();
 		const res2 = await worker.fetch(new IncomingRequest(apiUrl), env, ctx2);
 		await waitOnExecutionContext(ctx2);
 
-		expect(res2.status).toBe(200);
+		expect(res2.status).toBe(302);
 		expect(res2.headers.get("X-Cache")).toBe("HIT");
-		expect(fetchSpy).toHaveBeenCalledTimes(1);
+		expect(res2.headers.get("Location")).toBe(location.toString());
 	});
 
 	it("supports custom ?w= clamping and JPEG output for .jpg images", async () => {
-		const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
-			new Response(SAMPLE_JPEG_BYTES, {
-				status: 200,
-				headers: { "Content-Type": "image/jpeg" },
-			})
-		);
-
 		const source = "https://caymelighting.com/wp-content/uploads/2026/11/lamp.jpg";
 		const apiUrl = `https://example.com/api/image?url=${encodeURIComponent(source)}&w=5000`;
 
@@ -173,25 +153,18 @@ describe("cayme-api worker", () => {
 		const res = await worker.fetch(new IncomingRequest(apiUrl), env, ctx);
 		await waitOnExecutionContext(ctx);
 
-		expect(res.status).toBe(200);
-		expect(res.headers.get("Content-Type")).toBe("image/jpeg");
-		expect(res.headers.get("X-Image-Normalized")).toBe("wsrv-jpg");
+		expect(res.status).toBe(302);
+		expect(res.headers.get("X-Image-Normalized")).toBe("wsrv-redirect-jpg");
 		expect(res.headers.get("X-Image-Width")).toBe("2000");
 
-		const calledUrl = new URL(String(fetchSpy.mock.calls[0][0]));
-		expect(calledUrl.searchParams.get("w")).toBe("2000");
-		expect(calledUrl.searchParams.get("output")).toBe("jpg");
-		expect(calledUrl.searchParams.get("q")).toBe("85");
+		const location = new URL(res.headers.get("Location") || "");
+		expect(location.origin).toBe("https://wsrv.nl");
+		expect(location.searchParams.get("w")).toBe("2000");
+		expect(location.searchParams.get("output")).toBe("jpg");
+		expect(location.searchParams.get("q")).toBe("85");
 	});
 
 	it("supports HEAD requests on /api/image without a response body", async () => {
-		vi.spyOn(globalThis, "fetch").mockResolvedValue(
-			new Response(SAMPLE_PNG_BYTES, {
-				status: 200,
-				headers: { "Content-Type": "image/png" },
-			})
-		);
-
 		const source = "https://caymelighting.com/wp-content/uploads/2026/11/head-check.webp";
 		const apiUrl = `https://example.com/api/image?url=${encodeURIComponent(source)}`;
 
@@ -203,25 +176,22 @@ describe("cayme-api worker", () => {
 		);
 		await waitOnExecutionContext(ctx);
 
-		expect(res.status).toBe(200);
-		expect(res.headers.get("Content-Type")).toBe("image/png");
+		expect(res.status).toBe(302);
+		expect(res.headers.get("Location")).toContain("https://wsrv.nl/");
 		expect((await res.arrayBuffer()).byteLength).toBe(0);
 	});
 
-	it("falls back to direct PNG with corrected Content-Type when wsrv.nl fails", async () => {
-		const fetchSpy = vi
-			.spyOn(globalThis, "fetch")
-			.mockResolvedValueOnce(new Response("Service Unavailable", { status: 503 }))
-			.mockResolvedValueOnce(
-				new Response(SAMPLE_PNG_BYTES, {
-					status: 200,
-					// Wrong MIME type from upstream; magic bytes should fix it
-					headers: { "Content-Type": "application/octet-stream" },
-				})
-			);
+	it("serves direct PNG with corrected Content-Type when ?direct=1 is requested", async () => {
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+			new Response(SAMPLE_PNG_BYTES, {
+				status: 200,
+				// Wrong MIME type from upstream; magic bytes should fix it
+				headers: { "Content-Type": "application/octet-stream" },
+			})
+		);
 
 		const source = "https://caymelighting.com/wp-content/uploads/2026/11/direct-fallback.png";
-		const apiUrl = `https://example.com/api/image?url=${encodeURIComponent(source)}`;
+		const apiUrl = `https://example.com/api/image?url=${encodeURIComponent(source)}&direct=1`;
 
 		const ctx = createExecutionContext();
 		const res = await worker.fetch(new IncomingRequest(apiUrl), env, ctx);
@@ -231,22 +201,20 @@ describe("cayme-api worker", () => {
 		expect(res.headers.get("Content-Type")).toBe("image/png");
 		expect(res.headers.get("X-Image-Normalized")).toBe("direct-fallback");
 		expect(res.headers.get("Cache-Control")).toBe("private, max-age=300");
-		expect(fetchSpy).toHaveBeenCalledTimes(2);
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
 	});
 
-	it("extracts embedded PNG from an unmasked Canva SVG when wsrv.nl fails", async () => {
+	it("extracts embedded PNG from an unmasked Canva SVG when ?direct=1 is requested", async () => {
 		const simpleSvg = `<svg xmlns="http://www.w3.org/2000/svg"><defs/><g><image xlink:href="data:image/png;base64,${toBase64(SAMPLE_PNG_BYTES)}"/></g></svg>`;
-		vi.spyOn(globalThis, "fetch")
-			.mockResolvedValueOnce(new Response("Error", { status: 502 }))
-			.mockResolvedValueOnce(
-				new Response(simpleSvg, {
-					status: 200,
-					headers: { "Content-Type": "image/svg+xml" },
-				})
-			);
+		vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+			new Response(simpleSvg, {
+				status: 200,
+				headers: { "Content-Type": "image/svg+xml" },
+			})
+		);
 
 		const source = "https://caymelighting.com/wp-content/uploads/2026/11/simple-fallback.svg";
-		const apiUrl = `https://example.com/api/image?url=${encodeURIComponent(source)}`;
+		const apiUrl = `https://example.com/api/image?url=${encodeURIComponent(source)}&direct=1`;
 
 		const ctx = createExecutionContext();
 		const res = await worker.fetch(new IncomingRequest(apiUrl), env, ctx);
@@ -257,19 +225,17 @@ describe("cayme-api worker", () => {
 		expect(res.headers.get("X-Image-Normalized")).toBe("svg-extracted-fallback");
 	});
 
-	it("returns 502 instead of broken masked SVG when wsrv.nl fails", async () => {
+	it("returns 502 instead of broken masked SVG when ?direct=1 is requested", async () => {
 		const maskedSvg = `<svg xmlns="http://www.w3.org/2000/svg"><defs><mask id="m"><image xlink:href="data:image/png;base64,${toBase64(SAMPLE_PNG_BYTES)}"/></mask></defs></svg>`;
-		vi.spyOn(globalThis, "fetch")
-			.mockResolvedValueOnce(new Response("Error", { status: 502 }))
-			.mockResolvedValueOnce(
-				new Response(maskedSvg, {
-					status: 200,
-					headers: { "Content-Type": "image/svg+xml" },
-				})
-			);
+		vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+			new Response(maskedSvg, {
+				status: 200,
+				headers: { "Content-Type": "image/svg+xml" },
+			})
+		);
 
 		const source = "https://caymelighting.com/wp-content/uploads/2026/11/masked-fallback.svg";
-		const apiUrl = `https://example.com/api/image?url=${encodeURIComponent(source)}`;
+		const apiUrl = `https://example.com/api/image?url=${encodeURIComponent(source)}&direct=1`;
 
 		const ctx = createExecutionContext();
 		const res = await worker.fetch(new IncomingRequest(apiUrl), env, ctx);
